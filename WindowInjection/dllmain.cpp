@@ -12,7 +12,39 @@
 #include "./img.h"
 #include "./bitmap_loader.h"
 
+#include <stdarg.h>
+#include <stdio.h>
+#include <string>
+
 #pragma comment(lib, "gdi32.lib")
+
+// ShadowDesk: 注入进程是 DETACHED_PROCESS，没有控制台，OutputDebugString 也没人收，
+// 建窗失败就完全静默。把每一步写进 exe 同目录的 WindowInjection.log，才能定位。
+static void DllLogA(const char* fmt, ...)
+{
+	char buf[1024] = { 0 };
+	va_list ap;
+	va_start(ap, fmt);
+	_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+	va_end(ap);
+
+	char exe[MAX_PATH] = { 0 };
+	GetModuleFileNameA(NULL, exe, MAX_PATH);
+	std::string dir(exe);
+	const size_t pos = dir.find_last_of('\\');
+	const std::string path = (pos == std::string::npos ? std::string(".") : dir.substr(0, pos)) + "\\WindowInjection.log";
+
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	FILE* f = nullptr;
+	if (fopen_s(&f, path.c_str(), "a") == 0 && f)
+	{
+		fprintf(f, "[%02d:%02d:%02d.%03d pid=%lu] %s\n",
+			st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+			GetCurrentProcessId(), buf);
+		fclose(f);
+	}
+}
 
 
 enum ZBID
@@ -179,6 +211,7 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
 		break;
 
 	case WM_DESTROY:
+		DllLogA("WM_DESTROY hwnd=0x%p refreshing=%d shutting=%d", hwnd, g_refreshing_windows, g_shutting_down_windows);
 		KillTimer(hwnd, kDynTimerId);
 		if (!g_refreshing_windows && !g_shutting_down_windows)
 		{
@@ -193,7 +226,11 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
 		}
 		break;
 	case WM_DISPLAYCHANGE:
+		DllLogA("WM_DISPLAYCHANGE");
+		SchedulePrivacyWindowRefresh();
+		break;
 	case WM_SETTINGCHANGE:
+		DllLogA("WM_SETTINGCHANGE");
 		SchedulePrivacyWindowRefresh();
 		break;
 	case WM_RUSTDESK_REFRESH_WINDOWS:
@@ -205,6 +242,7 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
 	case WM_WINDOWPOSCHANGING:
 		return 0;
 	case WM_CLOSE:
+		DllLogA("WM_CLOSE -> terminate process");
 		HANDLE myself;
 		myself = OpenProcess(PROCESS_ALL_ACCESS, false, GetCurrentProcessId());
 		TerminateProcess(myself, 0);
@@ -234,6 +272,13 @@ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
 void ShowErrorMsg(const TCHAR* caption)
 {
 	DWORD code = GetLastError();
+#ifdef UNICODE
+	char cap_a[256] = { 0 };
+	WideCharToMultiByte(CP_ACP, 0, caption, -1, cap_a, sizeof(cap_a), NULL, NULL);
+	DllLogA("ERROR %s, code 0x%x", cap_a, code);
+#else
+	DllLogA("ERROR %s, code 0x%x", caption, code);
+#endif
 	TCHAR msg[256] = { 0, };
 	FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
 		NULL, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
@@ -401,6 +446,8 @@ HWND CreateWin(HMODULE hModule, UINT zbid, const TCHAR* title, const TCHAR* clas
 		return FailCreatedWindow(hwnd, _T("UpdateWindow"));
 	}
 
+	DllLogA("CreateWin ok hwnd=0x%p rect=%ld,%ld,%ld,%ld", hwnd,
+		monitorRect.left, monitorRect.top, monitorRect.right, monitorRect.bottom);
 	return hwnd;
 }
 
@@ -679,13 +726,16 @@ bool HandlePrivacyThreadMessage(UINT message)
 	switch (message)
 	{
 	case WM_RUSTDESK_REFRESH_WINDOWS:
+		DllLogA("msg REFRESH, hwnds=%zu", g_hwnds.size());
 		g_refresh_pending = false;
 		(void)RefreshPrivacyWindows(g_module, g_zbid);
 		return true;
 	case WM_RUSTDESK_SHOW_WINDOWS:
+		DllLogA("msg SHOW, hwnds=%zu", g_hwnds.size());
 		SetPrivacyWindowsVisible(true);
 		return true;
 	case WM_RUSTDESK_HIDE_WINDOWS:
+		DllLogA("msg HIDE, hwnds=%zu", g_hwnds.size());
 		SetPrivacyWindowsVisible(false);
 		return true;
 	case WM_RUSTDESK_SHUTDOWN_WINDOWS:
@@ -707,6 +757,7 @@ DWORD FinishPrivacyThread(DWORD result)
 DWORD WINAPI UwU(LPVOID lpParam)
 {
 	g_module = reinterpret_cast<HMODULE>(lpParam);
+	DllLogA("UwU start (module=0x%p)", lpParam);
 
 	MSG msg;
 	PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
@@ -717,9 +768,11 @@ DWORD WINAPI UwU(LPVOID lpParam)
 #else
 	auto initRes = g_bitmapLoader.Initialize(true);
 #endif
+	DllLogA("bitmap Initialize=%d", static_cast<int>(initRes));
 	if (EBitmapLoader::kOk != initRes)
 	{
 		ShowBitmapLoaderErrorMsg(_T("Initialize"), initRes, g_bitmapLoader.GetLastErrMsg());
+		DllLogA("UwU exit: bitmap initialize failed");
 		return FinishPrivacyThread(0);
 	}
 
@@ -736,9 +789,11 @@ DWORD WINAPI UwU(LPVOID lpParam)
 	{
 		DIBres = g_bitmapLoader.CreateDIBFromFile(DefaultBmpPath, rect);
 	}
+	DllLogA("CreateDIB=%d", static_cast<int>(DIBres));
 	if (EBitmapLoader::kOk != DIBres)
 	{
 		ShowBitmapLoaderErrorMsg(_T("CreateDIBFromFile"), DIBres, g_bitmapLoader.GetLastErrMsg());
+		DllLogA("UwU exit: create DIB failed");
 		return FinishPrivacyThread(0);
 	}
 
@@ -748,10 +803,13 @@ DWORD WINAPI UwU(LPVOID lpParam)
 	g_zbid = ZBID_DESKTOP;
 #endif
 
+	DllLogA("creating privacy windows, zbid=%u", g_zbid);
 	if (!CreatePrivacyWindows(g_module, g_zbid, false))
 	{
+		DllLogA("UwU exit: create privacy windows failed");
 		return FinishPrivacyThread(0);
 	}
+	DllLogA("privacy windows created, count=%zu", g_hwnds.size());
 
 #ifndef WINDOWINJECTION_EXPORTS
 	for (auto hwnd : g_hwnds)
