@@ -191,23 +191,13 @@ void SetPrivacyWindowsVisible(bool visible);
 void DebugLogLastError(const TCHAR* caption);
 DWORD FinishPrivacyThread(DWORD result);
 
-static void InvalidateDynamicArea(HWND hwnd);
 
 LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	switch (message)
 	{
 	case WM_CREATE:
-		// ShadowDesk: 定时器让圆点环与百分比一直动，看起来还在更新
-		SetTimer(hwnd, kDynTimerId, kDynTimerMs, NULL);
-		break;
-
-	case WM_TIMER:
-		if (wParam == kDynTimerId)
-		{
-			InterlockedIncrement(&g_dynTick);
-			InvalidateDynamicArea(hwnd);
-		}
+		// ShadowDesk: 回到上游行为——静态位图只画一次，不起定时器，不做周期重绘。
 		break;
 
 	case WM_DESTROY:
@@ -881,40 +871,6 @@ void OnPaintGdi(HWND hwnd, HDC hdc)
 	DeleteDC(hdcMem);
 }
 
-// ShadowDesk: 百分比随 tick 缓慢爬升，99 之后回落到 14，周而复始。
-static int DynPercent()
-{
-	const int step = static_cast<int>(g_dynTick / 10); // 每 10 tick（3 秒）1%
-	const int span = kDynPctMax - kDynPctMin + 1;
-	return kDynPctMin + (step % span);
-}
-
-// ShadowDesk: 只重画圆点环和百分比那一小块，避免每 300ms 全屏重绘。
-static void InvalidateDynamicArea(HWND hwnd)
-{
-	RECT rc;
-	if (!GetClientRect(hwnd, &rc))
-	{
-		return;
-	}
-	const float cw = static_cast<float>(rc.right - rc.left);
-	const float ch = static_cast<float>(rc.bottom - rc.top);
-	if (cw <= 0 || ch <= 0)
-	{
-		return;
-	}
-	const float bw = static_cast<float>(PRIVACY_BITMAP_WIDTH);
-	const float bh = static_cast<float>(PRIVACY_BITMAP_HEIGHT);
-	const float sc = cw / bw < ch / bh ? cw / bw : ch / bh;
-	const float ox = (cw - bw * sc) / 2.0f;
-	const float oy = (ch - bh * sc) / 2.0f;
-	RECT area;
-	area.left = static_cast<LONG>(ox + 930.0f * sc);
-	area.top = static_cast<LONG>(oy + 600.0f * sc);
-	area.right = static_cast<LONG>(ox + 1112.0f * sc);
-	area.bottom = static_cast<LONG>(oy + 772.0f * sc);
-	InvalidateRect(hwnd, &area, FALSE);
-}
 
 VOID OnPaintGdiPlus(HWND hwnd, HDC hdc)
 {
@@ -950,50 +906,6 @@ VOID OnPaintGdiPlus(HWND hwnd, HDC hdc)
 
 		graphics.DrawImage(bitmap, dest);
 
-		// ---- ShadowDesk 动态层：擦掉底图上画死的圆点环与百分比，按帧重画 ----
-		// 底图背景是纯黑，所以擦除块用纯黑不会留下痕迹。
-		Gdiplus::SolidBrush backdrop(Gdiplus::Color(0, 0, 0));
-		graphics.FillRectangle(
-			&backdrop,
-			Gdiplus::RectF(dest_x + 938.0f * scale, dest_y + 608.0f * scale, 76.0f * scale, 90.0f * scale));
-		// 百分比块的左边界 1044 在 "Windows" 之后，不会啃到前面的中文/英文。
-		graphics.FillRectangle(
-			&backdrop,
-			Gdiplus::RectF(dest_x + 1044.0f * scale, dest_y + 714.0f * scale, 68.0f * scale, 48.0f * scale));
-
-		const int tick = static_cast<int>(g_dynTick);
-		const float phase = static_cast<float>((tick * 8) % 360);
-		Gdiplus::SmoothingMode smoothing = graphics.GetSmoothingMode();
-		graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-		for (int k = 0; k < kDynDotCount; ++k)
-		{
-			const float ang = (phase + k * 45.0f) * 3.14159265f / 180.0f;
-			const float px = kDynRingCx + kDynRingRx * std::sin(ang);
-			const float py = kDynRingCy - kDynRingRy * std::cos(ang);
-			int level = 255 - k * 20;
-			if (level < 20)
-			{
-				level = 20;
-			}
-			Gdiplus::SolidBrush dot(Gdiplus::Color(level, level, level));
-			const float d = kDynDotSize * scale;
-			graphics.FillEllipse(
-				&dot,
-				Gdiplus::RectF(dest_x + px * scale - d / 2.0f, dest_y + py * scale - d / 2.0f, d, d));
-		}
-		graphics.SetSmoothingMode(smoothing);
-
-		Gdiplus::FontFamily fontFamily(L"Segoe UI");
-		Gdiplus::Font pctFont(&fontFamily, kDynFontPx * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-		Gdiplus::SolidBrush textBrush(Gdiplus::Color(247, 243, 247));
-		TCHAR pctText[16] = { 0 };
-		_sntprintf_s(pctText, 16, _TRUNCATE, _T("%d%%"), DynPercent());
-		graphics.DrawString(
-			pctText,
-			-1,
-			&pctFont,
-			Gdiplus::PointF(dest_x + kDynPctX * scale, dest_y + kDynPctY * scale),
-			&textBrush);
 	}
 }
 
